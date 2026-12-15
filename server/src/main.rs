@@ -34,7 +34,9 @@ fn init_config(path: &Path) -> Result<(), String> {
     f.write_all(data.as_bytes())
         .and_then(|_| f.sync_all())
         .map_err(|_| "Cannot save configuration")?;
-    println!("Created private configuration. Edit PUBLIC_ORIGIN, DB_* and SMTP_* before running.");
+    println!(
+        "Created private configuration. Set PUBLIC_ORIGIN, SMTP_* and DB_BACKEND. Configure PostgreSQL (DB_*) or ScyllaDB (SCYLLA_*)."
+    );
     Ok(())
 }
 fn settings(path: Option<&str>) -> Result<Settings, String> {
@@ -130,7 +132,7 @@ async fn serve(config: Settings, demo: bool) -> Result<(), String> {
         .with_graceful_shutdown(shutdown())
         .await
         .map_err(|_| "HTTP server failed")?;
-    app.pool().close().await;
+    app.close().await;
     Ok(())
 }
 async fn shutdown() {

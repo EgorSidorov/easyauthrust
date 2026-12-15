@@ -6,7 +6,7 @@ resolver = "3"
 version = "1.0.0"
 license = "MIT"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.94"
 repository = "https://github.com/egorsidorov/easyauthrust"
 
 [workspace.dependencies]

@@ -8,7 +8,8 @@ pub struct Index(RwLock<HashMap<Uuid, (Uuid, i64)>>);
 
 impl Index {
     pub async fn load(
-        pool: &PgPool,
+        pool: Option<&PgPool>,
+        cql: Option<&scylla::Store>,
         s: &Settings,
         demo: bool,
     ) -> std::result::Result<Option<Self>, String> {
@@ -18,7 +19,21 @@ impl Index {
             _ => return Err("SESSION_MODE must be local or database".into()),
         }
         let mut map = HashMap::new();
-        if !demo {
+        if let Some(db) = cql {
+            let time = now();
+            db.scan(|user, account| {
+                if account.ban.is_none() {
+                    for (sid, token) in account.sessions {
+                        if token.expires > time {
+                            map.insert(sid, (user, token.expires));
+                        }
+                    }
+                }
+            })
+            .await
+            .map_err(|_| "ScyllaDB session bootstrap failed")?;
+        } else if !demo {
+            let pool = pool.ok_or("PostgreSQL unavailable")?;
             let mut rows=sqlx::query_as::<_,(Uuid,Uuid,i64)>(
                 "SELECT j.session_id,j.user_id,(extract(epoch from j.expired_date_time)*1000)::bigint
                  FROM jwt_token j JOIN app_user u ON u.id=j.user_id
@@ -35,6 +50,13 @@ impl Index {
             }
         }
         Ok(Some(Self(RwLock::new(map))))
+    }
+    pub fn expire(&self) -> Result<u64> {
+        let mut map = self.0.write().map_err(|_| Error::Storage)?;
+        let n = map.len();
+        let time = now();
+        map.retain(|_, (_, until)| *until > time || *until == 0);
+        Ok((n - map.len()) as u64)
     }
     pub fn active(&self, user: Uuid, id: Uuid) -> Result<bool> {
         Ok(self

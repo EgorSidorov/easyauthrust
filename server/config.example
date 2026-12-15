@@ -1,6 +1,15 @@
 # Generate with --init-config outside the checkout. Use single quotes for literal values.
 PUBLIC_ORIGIN=
 SERVER_PORT=8080
+DB_BACKEND=postgres
+# ScyllaDB only. Install server/db/scylla.cql in an existing keyspace.
+SCYLLA_NODES=127.0.0.1:9042
+SCYLLA_KEYSPACE=
+SCYLLA_DC=datacenter1
+SCYLLA_USERNAME=
+SCYLLA_PASSWORD=
+SCYLLA_CA_CERT=
+SCYLLA_ALLOW_ANONYMOUS=false
 DB_URL=postgresql://127.0.0.1:5432/auth_example
 DB_USER=
 DB_PASSWORD=

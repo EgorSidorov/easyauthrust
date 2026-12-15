@@ -1,4 +1,4 @@
-//! Runs against a fresh PostgreSQL cluster on a random loopback port.
+//! Uses disposable PostgreSQL by default, or an explicitly configured test keyspace.
 #[path = "../src/demo.rs"]
 mod demo;
 use axum::{Router, body::to_bytes, extract::Request, routing::any};
@@ -44,15 +44,40 @@ struct Web {
     internal: String,
     app: EasyAuth,
     config: Settings,
-    _cluster: demo::Cluster,
+    _cluster: Option<demo::Cluster>,
 }
 impl Web {
     async fn new() -> Self {
-        let (_cluster, port, pw) = demo::start().unwrap();
-        let seed = EasyAuth::demo(port, pw.clone(), include_str!("../db/postgresql.sql"))
-            .await
-            .unwrap();
-        seed.pool().close().await;
+        let mut cfg = Settings::new();
+        let _cluster = if let Ok(nodes) = std::env::var("TEST_SCYLLA_NODES") {
+            let name =
+                std::env::var("TEST_SCYLLA_KEYSPACE").expect("Use a fresh ea_test_* keyspace");
+            assert!(name.starts_with("ea_test_"));
+            cfg.insert("DB_BACKEND".into(), "scylla".into());
+            cfg.insert("SCYLLA_NODES".into(), nodes);
+            cfg.insert("SCYLLA_KEYSPACE".into(), name);
+            cfg.insert("SCYLLA_DC".into(), "datacenter1".into());
+            cfg.insert("SCYLLA_ALLOW_ANONYMOUS".into(), "true".into());
+            for key in ["SCYLLA_USERNAME", "SCYLLA_PASSWORD", "SCYLLA_CA_CERT"] {
+                if let Ok(value) = std::env::var(format!("TEST_{key}")) {
+                    cfg.insert(key.into(), value);
+                }
+            }
+            None
+        } else {
+            let (_cluster, port, pw) = demo::start().unwrap();
+            let seed = EasyAuth::demo(port, pw.clone(), include_str!("../db/postgresql.sql"))
+                .await
+                .unwrap();
+            seed.close().await;
+            cfg.insert(
+                "DB_URL".into(),
+                format!("postgres://127.0.0.1:{port}/postgres"),
+            );
+            cfg.insert("DB_USER".into(), "eademo".into());
+            cfg.insert("DB_PASSWORD".into(), pw);
+            Some(_cluster)
+        };
         let upstream = serve(Router::new().fallback(any(|r: Request| async move {
             for k in [
                 "authorization",
@@ -72,11 +97,7 @@ impl Web {
         })))
         .await;
         let internal = random();
-        let mut cfg = Settings::new();
         for (k, v) in [
-            ("DB_URL", format!("postgres://127.0.0.1:{port}/postgres")),
-            ("DB_USER", "eademo".into()),
-            ("DB_PASSWORD", pw),
             ("PUBLIC_ORIGIN", "https://app.example.test".into()),
             ("API_UPSTREAM", upstream),
             ("INTERNAL_ENABLED", "true".into()),
@@ -401,10 +422,10 @@ async fn local_sessions_survive_restart_and_need_no_pool_for_proxy_checks() {
         403,
     )
     .await;
-    w.app.pool().close().await;
+    w.app.close().await;
     let restarted = EasyAuth::connect(&w.config).await.unwrap();
     w.url = serve(restarted.router()).await;
-    restarted.pool().close().await;
+    restarted.close().await;
     check(w.req("GET", "session/check"), 204).await;
     check(w.req("GET", "api/items"), 200).await;
     check(w.req("POST", "api/items").body("hello"), 200).await;
@@ -432,4 +453,51 @@ async fn shared_mode_checks_each_revocation() {
     check(w.req("POST", "logout"), 200).await;
     w.url = left;
     check(w.req("GET", "session/check"), 401).await;
+}
+
+#[tokio::test]
+async fn duplicate_nickname_race_leaves_no_cookie_or_reserved_login() {
+    let w = Web::new().await;
+    let nick = random();
+    let register = |creds: &Value, name: &str| {
+        w.req("POST", "registration")
+            .json(&json!({"loginPasswordForm":creds,"userDetailsForm":{"nickName":name}}))
+    };
+    let (a, b) = (credentials(), credentials());
+    let (left, right) = tokio::join!(register(&a, &nick).send(), register(&b, &nick).send());
+    let (left, right) = (left.unwrap(), right.unwrap());
+    let (winner, loser, retry) = if left.status() == 201 {
+        (left, right, b)
+    } else {
+        (right, left, a)
+    };
+    assert_eq!(winner.status(), 201);
+    assert_eq!(loser.status(), 400);
+    assert!(loser.headers().get("set-cookie").is_none());
+    assert!(loser.headers().get("x-easyauth-csrf").is_none());
+    check(register(&retry, &random()), 201).await;
+}
+
+#[tokio::test]
+async fn reject_invalid_storage_configuration_before_connecting() {
+    let w = Web::new().await;
+    let mut settings = w.config.clone();
+    settings.insert("DB_BACKEND".into(), "unknown".into());
+    assert_eq!(
+        EasyAuth::connect(&settings).await.err().as_deref(),
+        Some("DB_BACKEND must be postgres or scylla")
+    );
+    settings.insert("DB_BACKEND".into(), "scylla".into());
+    settings.remove("SCYLLA_KEYSPACE");
+    assert_eq!(
+        EasyAuth::connect(&settings).await.err().as_deref(),
+        Some("Missing SCYLLA_KEYSPACE")
+    );
+    for name in ["shared.users", "my-keyspace", "other; USE other", "1a"] {
+        settings.insert("SCYLLA_KEYSPACE".into(), name.into());
+        assert_eq!(
+            EasyAuth::connect(&settings).await.err().as_deref(),
+            Some("Invalid SCYLLA_KEYSPACE")
+        );
+    }
 }

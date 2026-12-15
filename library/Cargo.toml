@@ -5,12 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Embeddable EasyAuth HTTP service for Axum with PostgreSQL"
+description = "Embeddable EasyAuth HTTP service for Axum with PostgreSQL or ScyllaDB"
 
 [dependencies]
 axum.workspace = true
 tokio.workspace = true
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "uuid", "chrono", "json"] }
+scylla = { version = "1.10", features = ["rustls-023"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+
 serde = {version = "1", features = ["derive"]}
 serde_json = "1"
 uuid = {version="1", features=["v4","serde"]}

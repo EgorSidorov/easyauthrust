@@ -37,10 +37,24 @@ pub struct Identity {
 }
 impl Identity {
     pub async fn insert(self, tx: &mut Tx, user: Uuid) -> Result<()> {
-        sqlx::query("INSERT INTO social(id,user_id,social_name,social_id) VALUES(nextval('social_seq'),$1,$2,$3)").bind(user).bind(self.name).bind(self.subject).execute(&mut **tx).await?;
+        if let Some(a) = tx.account() {
+            if a.social.contains_key(&self.name) {
+                return Err(Error::Code(22));
+            }
+            a.social.insert(self.name, self.subject);
+            return Ok(());
+        }
+        sqlx::query("INSERT INTO social(id,user_id,social_name,social_id) VALUES(nextval('social_seq'),$1,$2,$3)").bind(user).bind(self.name).bind(self.subject).execute(tx.sql()?).await?;
         Ok(())
     }
-    pub async fn exists(&self, pool: &PgPool) -> Result<bool> {
+    pub async fn exists(&self, app: &EasyAuth) -> Result<bool> {
+        if let Some(db) = app.cql() {
+            return Ok(db
+                .find(&format!("social:{}", self.name), &self.subject)
+                .await?
+                .is_some());
+        }
+        let pool = app.pool();
         Ok(sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM social WHERE social_name=$1 AND social_id=$2)",
         )
@@ -50,11 +64,14 @@ impl Identity {
         .await?)
     }
     pub async fn owner(&self, tx: &mut Tx) -> Result<Option<Uuid>> {
+        if let Tx::Scylla(e) = tx {
+            return Ok((e.doc.social.get(&self.name) == Some(&self.subject)).then_some(e.id));
+        }
         Ok(
             sqlx::query_scalar("SELECT user_id FROM social WHERE social_name=$1 AND social_id=$2")
                 .bind(&self.name)
                 .bind(&self.subject)
-                .fetch_optional(&mut **tx)
+                .fetch_optional(tx.sql()?)
                 .await?,
         )
     }
@@ -448,7 +465,7 @@ pub async fn finish(State(app): State<EasyAuth>, h: HeaderMap) -> Result<Respons
         .remove(cookie(&h, "ea_result").ok_or_else(invalid)?)
         .await
         .ok_or_else(invalid)?;
-    let registered = id.exists(app.pool()).await?;
+    let registered = id.exists(&app).await?;
     let token = key();
     let mut r=Json(json!({"registered":registered,"social":{"name":id.name,"socialMethod":"oauth","token":token}})).into_response();
     app.0.oauth.proofs.insert(token, id).await;

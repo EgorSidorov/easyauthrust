@@ -1,17 +1,32 @@
 use super::*;
 pub async fn insert(tx: &mut Tx, user: Uuid, login: &str, hash: String) -> Result<()> {
-    sqlx::query("INSERT INTO login_password(id,login,password,user_id) VALUES(nextval('login_password_seq'),$1,$2,$3)").bind(login).bind(hash).bind(user).execute(&mut **tx).await?;
+    if let Some(a) = tx.account() {
+        if a.login.is_some() {
+            return Err(Error::Code(13));
+        }
+        a.login = Some(login.into());
+        a.password = Some(hash);
+        return Ok(());
+    }
+    sqlx::query("INSERT INTO login_password(id,login,password,user_id) VALUES(nextval('login_password_seq'),$1,$2,$3)").bind(login).bind(hash).bind(user).execute(tx.sql()?).await?;
     Ok(())
 }
 pub async fn revoke(app: &EasyAuth, tx: &mut Tx, user: Uuid) -> Result<()> {
+    if let Some(a) = tx.account() {
+        app.forget(&a.sessions.keys().copied().collect::<Vec<_>>())?;
+        a.sessions.clear();
+        a.recovery = None;
+        a.recovery_until = None;
+        return Ok(());
+    }
     let ids = sqlx::query_scalar("DELETE FROM jwt_token WHERE user_id=$1 RETURNING session_id")
         .bind(user)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx.sql()?)
         .await?;
     app.forget(&ids)?;
     sqlx::query("DELETE FROM restore_login_password WHERE user_id=$1")
         .bind(user)
-        .execute(&mut **tx)
+        .execute(tx.sql()?)
         .await?;
     Ok(())
 }
@@ -27,10 +42,14 @@ pub async fn prove(app: &EasyAuth, s: &Session, v: &Value) -> Result<Tx> {
             return Err(Error::Code(26));
         }
         let mut tx = app.lock(s).await?;
-        if sqlx::query("SELECT 1 FROM login_password WHERE user_id=$1 AND password=$2")
+        if let Some(a) = tx.account() {
+            if a.password.as_deref() != Some(&hash) {
+                return Err(denied());
+            }
+        } else if sqlx::query("SELECT 1 FROM login_password WHERE user_id=$1 AND password=$2")
             .bind(owner)
             .bind(hash)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(tx.sql()?)
             .await?
             .is_none()
         {
@@ -75,6 +94,12 @@ pub async fn list(
     State(app): State<EasyAuth>,
     Extension(s): Extension<Session>,
 ) -> Result<Json<Value>> {
+    if let Some(db) = app.cql() {
+        let a = db.get(s.user_id).await?;
+        return Ok(Json(
+            json!({"loginAndPassword":a.login.is_some(),"socialNetworks":a.social.keys().collect::<Vec<_>>()}),
+        ));
+    }
     let (has,names):(bool,Vec<String>)=sqlx::query_as("SELECT EXISTS(SELECT 1 FROM login_password WHERE user_id=$1),ARRAY(SELECT social_name::text FROM social WHERE user_id=$1 ORDER BY id)").bind(s.user_id).fetch_one(app.pool()).await?;
     Ok(Json(json!({"loginAndPassword":has,"socialNetworks":names})))
 }
@@ -104,9 +129,19 @@ pub async fn drop_login(
 ) -> Result<()> {
     check(&app, &s, &v, "token")?;
     let mut tx = app.lock(&s).await?;
+    if let Some(a) = tx.account() {
+        if a.social.is_empty() {
+            return Err(Error::Code(8));
+        }
+        if a.login.take().is_none() {
+            return Err(Error::Code(14));
+        }
+        a.password = None;
+        return tx.commit().await;
+    }
     if sqlx::query("SELECT 1 FROM social WHERE user_id=$1")
         .bind(s.user_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(tx.sql()?)
         .await?
         .is_none()
     {
@@ -114,7 +149,7 @@ pub async fn drop_login(
     }
     if sqlx::query("DELETE FROM login_password WHERE user_id=$1")
         .bind(s.user_id)
-        .execute(&mut *tx)
+        .execute(tx.sql()?)
         .await?
         .rows_affected()
         == 0
@@ -132,9 +167,19 @@ pub async fn change_login(
     check(&app, &s, &v, "temporaryToken")?;
     let login = field(&v, "newLogin")?;
     let mut tx = app.lock(&s).await?;
+    if let Some(a) = tx.account() {
+        if a.login.is_none() {
+            return Err(Error::Code(14));
+        }
+        if a.login.as_deref() == Some(login) {
+            return Err(Error::Code(11));
+        }
+        a.login = Some(login.into());
+        return tx.commit().await;
+    }
     if sqlx::query("SELECT 1 FROM login_password WHERE login=$1")
         .bind(login)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(tx.sql()?)
         .await?
         .is_some()
     {
@@ -143,7 +188,7 @@ pub async fn change_login(
     if sqlx::query("UPDATE login_password SET login=$1 WHERE user_id=$2")
         .bind(login)
         .bind(s.user_id)
-        .execute(&mut *tx)
+        .execute(tx.sql()?)
         .await?
         .rows_affected()
         == 0
@@ -161,10 +206,15 @@ pub async fn change_password(
     check(&app, &s, &v, "temporaryToken")?;
     let hash = app.hash(field(&v, "newPassword")?).await?;
     let mut tx = app.lock(&s).await?;
-    if sqlx::query("UPDATE login_password SET password=$1 WHERE user_id=$2")
+    if let Some(a) = tx.account() {
+        if a.login.is_none() {
+            return Err(Error::Code(14));
+        }
+        a.password = Some(hash);
+    } else if sqlx::query("UPDATE login_password SET password=$1 WHERE user_id=$2")
         .bind(hash)
         .bind(s.user_id)
-        .execute(&mut *tx)
+        .execute(tx.sql()?)
         .await?
         .rows_affected()
         == 0
@@ -195,15 +245,24 @@ pub async fn unlink(
     check(&app, &s, &v, "temporaryToken")?;
     let mut tx = app.lock(&s).await?;
     let name = field(&v, "socialName")?;
+    if let Some(a) = tx.account() {
+        if a.login.is_none() && !a.social.keys().any(|k| k != name) {
+            return Err(Error::Code(8));
+        }
+        if a.social.remove(name).is_none() {
+            return Err(Error::Code(21));
+        }
+        return tx.commit().await;
+    }
     let other:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM login_password WHERE user_id=$1) OR EXISTS(SELECT 1 FROM social WHERE user_id=$1 AND social_name<>$2)")
-        .bind(s.user_id).bind(name).fetch_one(&mut *tx).await?;
+        .bind(s.user_id).bind(name).fetch_one(tx.sql()?).await?;
     if !other {
         return Err(Error::Code(8));
     }
     if sqlx::query("DELETE FROM social WHERE user_id=$1 AND social_name=$2")
         .bind(s.user_id)
         .bind(name)
-        .execute(&mut *tx)
+        .execute(tx.sql()?)
         .await?
         .rows_affected()
         == 0

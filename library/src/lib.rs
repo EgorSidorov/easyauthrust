@@ -39,13 +39,15 @@ pub use oauth::{Exchange, SocialProvider};
 pub use session::Session;
 
 pub type Settings = HashMap<String, String>;
-type Tx = Transaction<'static, Postgres>;
+mod scylla;
+use scylla::Tx;
 
 /// Cheap clone, sharing connection pools, bounded caches and cryptographic keys.
 #[derive(Clone)]
 pub struct EasyAuth(Arc<Inner>);
 struct Inner {
-    pool: PgPool,
+    pool: Option<PgPool>,
+    scylla: Option<Arc<scylla::Store>>,
     index: Option<index::Index>,
     keys: Keyset,
     origin: String,
@@ -97,7 +99,7 @@ fn origin(url: &str, secure: bool) -> std::result::Result<String, String> {
     Ok(url.into())
 }
 impl EasyAuth {
-    /// Connect to an existing PostgreSQL database. The caller must install the schema once.
+    /// Connect to PostgreSQL (default) or ScyllaDB. The caller must install the schema once.
     pub async fn connect(s: &Settings) -> std::result::Result<Self, String> {
         Self::open(s, false).await
     }
@@ -126,7 +128,7 @@ impl EasyAuth {
         );
         let app = Self::open(&s, true).await?;
         sqlx::raw_sql(schema)
-            .execute(&app.0.pool)
+            .execute(app.pool())
             .await
             .map_err(|_| "Demo schema failed")?;
         Ok(app)
@@ -151,33 +153,45 @@ impl EasyAuth {
             .tcp_nodelay(true)
             .build()
             .map_err(|_| "HTTP client setup failed")?;
-        let options = required(s, "DB_URL")?
-            .trim_start_matches("jdbc:")
-            .parse::<PgConnectOptions>()
-            .map_err(|_| "Invalid DB_URL")?
-            .username(required(s, "DB_USER")?)
-            .password(required(s, "DB_PASSWORD")?)
-            .options([
-                ("statement_timeout", "10000"),
-                ("lock_timeout", "3000"),
-                ("idle_in_transaction_session_timeout", "30000"),
-            ]);
-        let pool = PgPoolOptions::new()
-            .max_connections(limit(s, "DB_POOL_SIZE", 8, 256)? as u32)
-            .min_connections(1)
-            .test_before_acquire(false)
-            .acquire_timeout(Duration::from_secs(4))
-            .idle_timeout(Duration::from_secs(120))
-            .connect_with(options)
-            .await
-            .map_err(|_| "PostgreSQL unavailable. Check DB_URL, DB_USER and DB_PASSWORD")?;
-        if !demo {
-            sqlx::query("SELECT u.id,j.session_id,e.verified_address FROM app_user u, jwt_token j, app_email e, login_password p, banned_users b, social s, restore_login_password r, avatar a, role_to_user ru, role ro, authority_to_role ar, authority au, online_info oi, user_avatar_status av, second_factor_entity sf LIMIT 0")
+        let (pool, scylla) = match s
+            .get("DB_BACKEND")
+            .map(String::as_str)
+            .unwrap_or("postgres")
+        {
+            "scylla" => (None, Some(scylla::Store::open(s).await?)),
+            "postgres" => {
+                let options = required(s, "DB_URL")?
+                    .trim_start_matches("jdbc:")
+                    .parse::<PgConnectOptions>()
+                    .map_err(|_| "Invalid DB_URL")?
+                    .username(required(s, "DB_USER")?)
+                    .password(required(s, "DB_PASSWORD")?)
+                    .options([
+                        ("statement_timeout", "10000"),
+                        ("lock_timeout", "3000"),
+                        ("idle_in_transaction_session_timeout", "30000"),
+                    ]);
+                let pool = PgPoolOptions::new()
+                    .max_connections(limit(s, "DB_POOL_SIZE", 8, 256)? as u32)
+                    .min_connections(1)
+                    .test_before_acquire(false)
+                    .acquire_timeout(Duration::from_secs(4))
+                    .idle_timeout(Duration::from_secs(120))
+                    .connect_with(options)
+                    .await
+                    .map_err(|_| "PostgreSQL unavailable. Check DB_URL, DB_USER and DB_PASSWORD")?;
+                if !demo {
+                    sqlx::query("SELECT u.id,j.session_id,e.verified_address FROM app_user u, jwt_token j, app_email e, login_password p, banned_users b, social s, restore_login_password r, avatar a, role_to_user ru, role ro, authority_to_role ar, authority au, online_info oi, user_avatar_status av, second_factor_entity sf LIMIT 0")
             .execute(&pool).await.map_err(|_|"Missing PostgreSQL schema or privileges. See server/db/postgresql.sql")?;
-        }
+                }
+                (Some(pool), None)
+            }
+            _ => return Err("DB_BACKEND must be postgres or scylla".into()),
+        };
         let (events, _) = tokio::sync::broadcast::channel(256);
         Ok(Self(Arc::new(Inner {
-            index: index::Index::load(&pool, s, demo).await?,
+            index: index::Index::load(pool.as_ref(), scylla.as_deref(), s, demo).await?,
+            scylla,
             pool,
             keys,
             origin: origin_url,
@@ -195,8 +209,20 @@ impl EasyAuth {
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Event> {
         self.0.events.subscribe()
     }
+    /// Available for PostgreSQL hosts. Use postgres_pool() in backend-independent code.
+    /// # Panics
+    /// Panics if called on a ScyllaDB instance.
     pub fn pool(&self) -> &PgPool {
-        &self.0.pool
+        self.postgres_pool()
+            .expect("ScyllaDB has no PostgreSQL pool")
+    }
+    pub fn postgres_pool(&self) -> Option<&PgPool> {
+        self.0.pool.as_ref()
+    }
+    pub async fn close(&self) {
+        if let Some(pg) = self.postgres_pool() {
+            pg.close().await;
+        }
     }
     /// Mount at the root. Strip /auth at your reverse proxy.
     pub fn router(&self) -> Router {
@@ -278,6 +304,9 @@ impl EasyAuth {
         .layer(middleware::from_fn_with_state(self.clone(), guard))
     }
     pub async fn clean_expired(&self) -> Result<u64> {
+        if self.cql().is_some() {
+            return self.0.index.as_ref().map_or(Ok(0), index::Index::expire);
+        }
         let ids=sqlx::query_scalar("DELETE FROM jwt_token WHERE id IN (SELECT id FROM jwt_token WHERE expired_date_time < now() AT TIME ZONE 'UTC' ORDER BY expired_date_time LIMIT 1000 FOR UPDATE SKIP LOCKED) AND session_id IS NOT NULL RETURNING session_id").fetch_all(self.pool()).await?;
         self.forget(&ids)?;
         Ok(ids.len() as u64)
