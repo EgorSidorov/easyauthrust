@@ -1,0 +1,27 @@
+[workspace]
+members = ["library", "server"]
+resolver = "3"
+
+[workspace.package]
+version = "1.0.0"
+license = "MIT"
+edition = "2024"
+rust-version = "1.90"
+repository = "https://github.com/egorsidorov/easyauthrust"
+
+[workspace.dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "net", "sync"] }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+codegen-units = 1
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package.bcrypt]
+opt-level = 3
+[profile.dev.package.blowfish]
+opt-level = 3

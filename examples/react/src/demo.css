@@ -1,0 +1,76 @@
+body {
+  margin: 0;
+}
+.demo {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: radial-gradient(ellipse at 30% 20%, #edf1ff, transparent 58%), #f5f7fb;
+  color: #18213a;
+  font-family: system-ui, sans-serif;
+}
+.demo > header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  padding: 20px clamp(16px, 5vw, 76px);
+}
+.demo > header span {
+  font-weight: 730;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 20px;
+  letter-spacing: -0.7px;
+}
+.demo > header nav {
+  display: flex;
+  padding: 4px;
+  border: 1px solid #14264a17;
+  background: #172e5306;
+  border-radius: 30px;
+}
+.demo a {
+  display: block;
+  text-decoration: none;
+  padding: 9px 17px;
+  color: inherit;
+  font-size: 14px;
+  font-weight: 520;
+  border-radius: 24px;
+}
+.demo a[aria-current] {
+  background: white;
+  box-shadow: 0 2px 6px #14264a12;
+}
+.demo .playground {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 100%;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 28px 16px 90px;
+}
+.demo.field {
+  background: #e8ebe1;
+  color: #203e33;
+}
+@media (max-width: 520px) {
+  .demo > header {
+    gap: 6px;
+    padding: 16px 12px;
+  }
+  .demo > header span {
+    font-size: 16px;
+    gap: 4px;
+  }
+  .demo a {
+    padding: 8px 10px;
+    font-size: 12px;
+  }
+  .demo .playground {
+    padding: 20px 12px 32px;
+  }
+}

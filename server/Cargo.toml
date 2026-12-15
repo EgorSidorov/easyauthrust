@@ -1,0 +1,22 @@
+[package]
+name = "easyauthrust-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standalone EasyAuth service and authentication proxy"
+publish = false
+
+[dependencies]
+easyauthrust = { path = "../library" }
+axum.workspace = true
+tokio.workspace = true
+dotenvy = "0.15"
+tempfile = "3"
+rand = "0.9"
+
+[dev-dependencies]
+reqwest = {version = "0.12", default-features = false,features=["json","rustls-tls"]}
+serde_json = "1"
+url = "2"
